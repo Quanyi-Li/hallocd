@@ -5,6 +5,7 @@ import dynamic from "next/dynamic";
 import { motion } from "framer-motion";
 import { ArrowUp } from "lucide-react";
 import { useExperience } from "./ExperienceContext";
+import ConfirmDesignButton from "./ConfirmDesignButton";
 import { useLang } from "@/lib/i18n";
 import {
   DEFAULT_DIY_SCALARS,
@@ -627,10 +628,14 @@ export default function DIYStudio() {
   const [activeLayer, setActiveLayer] = useState<LayerId>("disc");
 
   /* ---- 联动状态（面板 ↔ 3D 场景） ---- */
-  const [discColor, setDiscColor] = useState<string>("#E0E0E0");
   const [discArt, setDiscArt] = useState<ImgFile | null>(null);
   /* 数据闭环：updateDesign 由下方同步 effect 使用（局部更新，不覆盖信纸数据） */
   const { updateDesign, discColor: ctxDiscColor, spineText: ctxSpineText, spineFont: ctxSpineFont, spineTheme: ctxSpineTheme, spineTextColor: ctxSpineTextColor, showObi: ctxShowObi, obiText: ctxObiText, obiFont: ctxObiFont, obiTheme: ctxObiTheme, obiTextColor: ctxObiTextColor } = useExperience();
+  /* 盘面底色（v2.28：编辑器里的「Disc Color」调色盘已移除）
+     —— 不再有一份「只管这一处」的本地 state，直接读全局 design 快照：
+     agent 下单时带的盘面色照样生效，DIY 里没有选择器时就是出厂值
+     #E0E0E0（镭射银）。盘面图（discArt）照旧可上传，颜色只是不再由用户选。 */
+  const discColor = ctxDiscColor;
   /* Blob URL 登记簿：统一管理所有上传图片的生命周期
      （提前到这里 —— 恢复草稿时要用它把 IndexedDB 里的图重新变成 blob: URL） */
   const blobs = useBlobUrlRegistry();
@@ -692,7 +697,6 @@ export default function DIYStudio() {
      app/layout.tsx so it is never unmounted, therefore text / colour / font survive.
      Uploaded images are Blob URLs released on unmount, so they are NOT restored. */
   useEffect(() => {
-    setDiscColor(ctxDiscColor);
     setSpineText(ctxSpineText);
     setSpineFont(ctxSpineFont as SpineFontId);
     setSpineTheme(ctxSpineTheme as SpineThemeId);
@@ -768,7 +772,11 @@ export default function DIYStudio() {
       /* 标量 */
       if (alive) {
         const s = draft.scalars;
-        setDiscColor(s.discColor || DEFAULT_DIY_SCALARS.discColor);
+        /* 盘面色没有本地 state 了 —— 恢复草稿时直接写回全局快照，
+           和改动前的行为一致（草稿里的盘面色照样生效）。 */
+        updateDesign({
+          discColor: s.discColor || DEFAULT_DIY_SCALARS.discColor,
+        });
         setCaseTint(s.caseTint || DEFAULT_DIY_SCALARS.caseTint);
         setSpineText(s.spineText);
         setSpineFont(s.spineFont as SpineFontId);
@@ -834,7 +842,7 @@ export default function DIYStudio() {
     return () => {
       alive = false;
     };
-  }, [blobs]);
+  }, [blobs, updateDesign]);
 
   /* ------------------------------------------------------------------ */
   /*  草稿保存（v2.8 / G5）                                              */
@@ -957,8 +965,10 @@ export default function DIYStudio() {
     setBackCover(null);
     setSpineImage(null);
     setObi(null);
-    /* 标量也回到出厂值 —— 留着旧文字却把草稿删了，是自相矛盾的 */
-    setDiscColor(reset.discColor);
+    /* 标量也回到出厂值 —— 留着旧文字却把草稿删了，是自相矛盾的。
+       盘面色的本地 state 已经没了，改写回全局快照 ——
+       顺带保证「清除后」这一版跟丢弃快照逐键相等，草稿不会被立刻写回来。 */
+    updateDesign({ discColor: reset.discColor });
     setCaseTint(reset.caseTint);
     setSpineText(reset.spineText);
     setSpineFont(reset.spineFont as SpineFontId);
@@ -969,7 +979,7 @@ export default function DIYStudio() {
     setObiFont(reset.obiFont as SpineFontId);
     setObiTheme(reset.obiTheme as SpineThemeId);
     setObiTextColor(reset.obiTextColor);
-  }, [blobs]);
+  }, [blobs, updateDesign]);
 
   /* 数据闭环：把定制实时同步到全局（录音 / NFC 预览展示同一张 CD） */
   useEffect(() => {
@@ -1016,6 +1026,22 @@ export default function DIYStudio() {
   /* ---- AI 提示框（UI 展示） ---- */
   const [prompt, setPrompt] = useState("");
   const [aiNote, setAiNote] = useState(false);
+
+  /* ---- 「确认定制」悬浮按钮的显隐 ----
+     它是 fixed 定位的，会一直贴在视口底部 —— 滚到下面的录音 / 结账区
+     就得撤掉，不然会盖住结账按钮。所以盯着本区段还在不在视口里。 */
+  const diySectionRef = useRef<HTMLElement>(null);
+  const [diyInView, setDiyInView] = useState(false);
+  useEffect(() => {
+    const el = diySectionRef.current;
+    if (!el) return;
+    const io = new IntersectionObserver(
+      (entries) => setDiyInView(entries[0]?.isIntersecting ?? false),
+      { rootMargin: "-12% 0px -12% 0px" },
+    );
+    io.observe(el);
+    return () => io.disconnect();
+  }, []);
 
   /* ---- 2D / 3D 视角 & 正/背面 & 完整/独立 ---- */
   const [view, setView] = useState<"2d" | "3d">("3d");
@@ -1151,6 +1177,7 @@ export default function DIYStudio() {
   return (
     <section
       id="next-section"
+      ref={diySectionRef}
       className="relative min-h-screen bg-[#F8F4EC] px-6 py-24 text-[#1C2329] sm:px-12"
     >
       {/* 区块标题 */}
@@ -1408,8 +1435,6 @@ export default function DIYStudio() {
           <CustomizationPanel
             activeLayer={activeLayer}
             onLayerChange={handleLayerChange}
-            discColor={discColor}
-            onColorChange={setDiscColor}
             discArtName={discArt?.name ?? null}
             onDiscArtUpload={handleDiscArtUpload}
             onDiscArtClear={clearDiscArt}
@@ -1481,6 +1506,9 @@ export default function DIYStudio() {
           )}
         </div>
       </div>
+
+      {/* 「确认定制」—— DIY 的最终节点（悬浮在视口底部） */}
+      <ConfirmDesignButton visible={diyInView} caseTint={caseTint} />
     </section>
   );
 }

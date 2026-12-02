@@ -1,10 +1,12 @@
 "use client";
 
 import {
+  useCallback,
   useEffect,
   useRef,
   useState,
   type PointerEvent as ReactPointerEvent,
+  type ReactNode,
 } from "react";
 import Link from "next/link";
 import { AnimatePresence, motion } from "framer-motion";
@@ -13,8 +15,10 @@ import {
   Check,
   ImagePlus,
   Mic,
+  Redo2,
   RotateCcw,
   Sparkles,
+  Undo2,
   Video,
   X,
 } from "lucide-react";
@@ -30,6 +34,37 @@ import { PAPER_SKINS } from "./paperSkins";
 import { SPINE_FONTS, SPINE_THEMES } from "./CustomizationPanel";
 
 type RecState = "idle" | "recording" | "recorded";
+
+/* ------------------------------------------------------------------ */
+/*  撤销 / 重做：信纸编辑区的历史记录                                  */
+/* ------------------------------------------------------------------ */
+
+/* 一笔手写：归一化坐标（0~1）+ 落笔时的颜色与笔触
+   归一化是为了换纸张 / 改窗口大小之后还能把笔画画回原位 */
+type InkStroke = {
+  points: { x: number; y: number }[];
+  color: string;
+  size: number;
+};
+
+/* 历史栈里的一条快照：正文 + 当时的笔画列表
+   快照里存的是笔画「引用数组」（笔画画完就不再改，可安全共享），
+   不是笔画数量 —— 用数量的话，撤销会把笔画数组截断掉，
+   重做时笔画本体已经没了，就再也画不回来。 */
+type EditorSnapshot = {
+  text: string;
+  strokes: InkStroke[];
+};
+
+/* 历史上限：超过就把最老的一条丢掉，免得无限涨 */
+const MAX_HISTORY = 60;
+
+/* 撤销 / 重做按钮的文案 —— 受保护的 lib/i18n.tsx 不动，文案内联在此 */
+const UNDO_COPY = {
+  zh: { undo: "撤销", redo: "重做" },
+  en: { undo: "Undo", redo: "Redo" },
+} as const;
+
 type MediaFile = {
   url: string;
   name: string;
@@ -532,6 +567,43 @@ function MiniCasePreview() {
 }
 
 
+/* 带提示气泡的小图标按钮（撤销 / 重做用）
+   —— 气泡用纯 CSS 做（group-hover），不引第三方 tooltip 库 */
+function TooltipButton({
+  label,
+  disabled = false,
+  onClick,
+  testId,
+  children,
+}: {
+  label: string;
+  disabled?: boolean;
+  onClick: () => void;
+  testId?: string;
+  children: ReactNode;
+}) {
+  return (
+    <span className="group relative inline-flex">
+      <button
+        type="button"
+        onClick={onClick}
+        disabled={disabled}
+        aria-label={label}
+        data-testid={testId}
+        className="flex h-7 w-7 items-center justify-center rounded-md bg-black/5 text-[#1C2329]/60 transition hover:bg-black/10 hover:text-[#1C2329] disabled:pointer-events-none disabled:opacity-30 disabled:hover:bg-black/5"
+      >
+        {children}
+      </button>
+      <span
+        role="tooltip"
+        className="pointer-events-none absolute bottom-full left-1/2 z-30 mb-1.5 -translate-x-1/2 whitespace-nowrap rounded-md bg-[#1C2329] px-2 py-1 text-[10px] font-medium tracking-wide text-[#F8F4EC] opacity-0 shadow-lg transition-opacity duration-150 group-hover:opacity-100"
+      >
+        {label}
+      </span>
+    </span>
+  );
+}
+
 export default function RecordStudio() {
   const {
     updateDesign,
@@ -566,6 +638,7 @@ export default function RecordStudio() {
   } = useExperience();
   const { t, lang } = useLang();
   const rt = t.record;
+  const undoCopy = UNDO_COPY[lang];
   const handoffNext = HANDOFF_NEXT[lang];
   /* HANDOFF: hand the assets over to the agent desk (/agents) */
   const {
@@ -586,6 +659,22 @@ export default function RecordStudio() {
   /* 信纸文案（可自定义，默认温柔长文） */
   const [letterText, setLetterText] = useState(DEFAULT_LETTER_TEXT);
   const [signature, setSignature] = useState(DEFAULT_SIGNATURE);
+
+  /* ---------------- 撤销 / 重做（信纸编辑区） ---------------- */
+  const [hist, setHist] = useState<{ items: EditorSnapshot[]; index: number }>({
+    items: [{ text: "", strokes: [] }],
+    index: 0,
+  });
+  /* 当前生效的笔画列表（主数据）；历史快照各自存了一份当时的引用数组 */
+  const strokesRef = useRef<InkStroke[]>([]);
+  /* 正在画的那一笔 */
+  const currentStrokeRef = useRef<InkStroke | null>(null);
+  /* 正文最新值（给撤销 / 去抖用，避免闭包里拿到旧值） */
+  const letterTextRef = useRef(letterText);
+  /* 输入停顿的定时器 */
+  const textTimerRef = useRef<number | null>(null);
+  /* 信纸正文的 textarea（快捷键要区分「是不是在改别的地方」） */
+  const letterAreaRef = useRef<HTMLTextAreaElement | null>(null);
   /* 信纸皮肤 + 书写方式 + 排版（字号 / 墨色） */
   const [paperId, setPaperId] = useState<string>(PAPER_SKINS[0].id);
   const [letterMode, setLetterMode] = useState<"type" | "handwrite">("type");
@@ -609,16 +698,35 @@ export default function RecordStudio() {
     const idx = FONT_SIZES.indexOf(ctxLetterFontSize);
     if (idx >= 0) setFontIdx(idx);
     setInkColor(ctxLetterColor);
+    /* 撤销栈的基线 = 恢复后的初始正文（用户第一次动作之前的状态） */
+    const baseText = ctxLetterText || DEFAULT_LETTER_TEXT;
+    letterTextRef.current = baseText;
+    setHist({ items: [{ text: baseText, strokes: [] }], index: 0 });
     /* eslint-disable-next-line react-hooks/exhaustive-deps */
   }, []);
 
   /* 语言切换：信纸正文 / 落款仍是未改动的默认值时，跟随语言替换 */
   useEffect(() => {
-    setLetterText((v) =>
-      v === LETTER_DEFAULTS.zh.text || v === LETTER_DEFAULTS.en.text
-        ? LETTER_DEFAULTS[lang].text
-        : v,
-    );
+    /* 用 ref 里的最新值判断（而不是 setState 的函数式更新 —— 那里再 setState
+       是把副作用塞进更新函数，React 的 StrictMode 会重复调用它）。
+       letterTextRef 由「恢复草稿 / 用户输入 / 撤销」三处同步。 */
+    const cur = letterTextRef.current;
+    const isDefault =
+      cur === LETTER_DEFAULTS.zh.text || cur === LETTER_DEFAULTS.en.text;
+    if (isDefault) {
+      letterTextRef.current = LETTER_DEFAULTS[lang].text;
+      setLetterText(LETTER_DEFAULTS[lang].text);
+      /* 还没动过（历史栈里只有基线一条）时，基线也要跟着换，
+         否则第一次撤销会跳回另一种语言的出厂正文。 */
+      setHist((prev) =>
+        prev.items.length === 1 && prev.index === 0
+          ? {
+              ...prev,
+              items: [{ ...prev.items[0], text: LETTER_DEFAULTS[lang].text }],
+            }
+          : prev,
+      );
+    }
     setSignature((v) =>
       v === LETTER_DEFAULTS.zh.sign || v === LETTER_DEFAULTS.en.sign
         ? LETTER_DEFAULTS[lang].sign
@@ -648,16 +756,142 @@ export default function RecordStudio() {
     updateDesign,
   ]);
 
-  /* 切换信纸会重建画布、清空笔迹，Context 里的手写图同步失效 */
-  useEffect(() => {
-    updateDesign({ handwrittenImage: null });
-  }, [paperId, updateDesign]);
-
   /* 手写板：原生 canvas + Pointer Events（不引入额外依赖） */
   const handwriteRef = useRef<HTMLCanvasElement | null>(null);
   const drawingRef = useRef(false);
   const lastPointRef = useRef<{ x: number; y: number } | null>(null);
   const lastExportRef = useRef(0);
+
+  /* 切换信纸会重建画布、清空笔迹，Context 里的手写图同步失效 */
+  useEffect(() => {
+    strokesRef.current = [];
+    currentStrokeRef.current = null;
+    updateDesign({ handwrittenImage: null });
+    /* 笔迹是「画在纸上」的东西 —— 换了纸，历史里所有快照的笔迹一并作废。
+       否则撤销会凭空把旧纸上的墨迹搬到新纸上来。 */
+    setHist((prev) => ({
+      items: prev.items.map((it) => ({ ...it, strokes: [] })),
+      index: prev.index,
+    }));
+  }, [paperId, updateDesign]);
+
+  /* ---------------- 撤销 / 重做（信纸编辑区） ---------------- */
+  const redrawCanvas = useCallback(() => {
+    const c = handwriteRef.current;
+    const ctx = c?.getContext("2d");
+    if (!c || !ctx) return;
+    const rect = c.getBoundingClientRect();
+    if (rect.width < 1 || rect.height < 1) return;
+    /* 先按设备像素清空（ctx 上还挂着 dpr 的缩放，得先摘掉再复原） */
+    ctx.save();
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, c.width, c.height);
+    ctx.restore();
+    for (const s of strokesRef.current) {
+      const pts = s.points;
+      if (pts.length === 0) continue;
+      ctx.strokeStyle = s.color;
+      ctx.fillStyle = s.color;
+      ctx.lineWidth = s.size;
+      ctx.lineCap = "round";
+      ctx.lineJoin = "round";
+      if (pts.length === 1) {
+        /* 只点了一下：画成一个圆点 */
+        ctx.beginPath();
+        ctx.arc(pts[0].x * rect.width, pts[0].y * rect.height, s.size / 2, 0, Math.PI * 2);
+        ctx.fill();
+        continue;
+      }
+      ctx.beginPath();
+      ctx.moveTo(pts[0].x * rect.width, pts[0].y * rect.height);
+      for (let i = 1; i < pts.length; i++) {
+        ctx.lineTo(pts[i].x * rect.width, pts[i].y * rect.height);
+      }
+      ctx.stroke();
+    }
+  }, []);
+
+  /* 记一条快照：正文 + 当时的笔画列表 */
+  const pushSnapshot = useCallback((text: string) => {
+    setHist((prev) => {
+      /* 新的动作会截断 redo 分支 */
+      const items = prev.items.slice(0, prev.index + 1);
+      items.push({ text, strokes: strokesRef.current.slice() });
+      let index = items.length - 1;
+      while (items.length > MAX_HISTORY) {
+        items.shift();
+        index -= 1;
+      }
+      return { items, index };
+    });
+  }, []);
+
+  /* 把快照应用回编辑器：正文 + 笔画 + 导出的手写图 */
+  const applySnapshot = useCallback(
+    (snap: EditorSnapshot) => {
+      letterTextRef.current = snap.text;
+      setLetterText(snap.text);
+      /* 整份替换而不是截断 —— 截断会把笔画本体删掉，重做时就画不回来了 */
+      strokesRef.current = snap.strokes.slice();
+      redrawCanvas();
+      const c = handwriteRef.current;
+      updateDesign({
+        handwrittenImage:
+          strokesRef.current.length > 0 && c ? c.toDataURL("image/png") : null,
+      });
+    },
+    [redrawCanvas, updateDesign],
+  );
+
+  const canUndo = hist.index > 0;
+  const canRedo = hist.index < hist.items.length - 1;
+
+  const undo = useCallback(() => {
+    /* 正在输入的定时器要先掐掉 ——
+       否则它会把这个「打了一半」的正文又当成一次动作推回去。 */
+    if (textTimerRef.current) {
+      window.clearTimeout(textTimerRef.current);
+      textTimerRef.current = null;
+    }
+    if (hist.index <= 0) return;
+    const index = hist.index - 1;
+    applySnapshot(hist.items[index]);
+    setHist((prev) => ({ ...prev, index }));
+  }, [hist, applySnapshot]);
+
+  const redo = useCallback(() => {
+    if (textTimerRef.current) {
+      window.clearTimeout(textTimerRef.current);
+      textTimerRef.current = null;
+    }
+    if (hist.index >= hist.items.length - 1) return;
+    const index = hist.index + 1;
+    applySnapshot(hist.items[index]);
+    setHist((prev) => ({ ...prev, index }));
+  }, [hist, applySnapshot]);
+
+  /* 快捷键：Ctrl+Z 撤销 / Ctrl+Y（以及 Ctrl+Shift+Z）重做
+     —— 别的输入框里保留浏览器原生撤销，我们只接管信纸区。 */
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (!(e.ctrlKey || e.metaKey)) return;
+      const k = e.key.toLowerCase();
+      const isUndo = k === "z" && !e.shiftKey;
+      const isRedo = k === "y" || (k === "z" && e.shiftKey);
+      if (!isUndo && !isRedo) return;
+      const el = e.target as HTMLElement | null;
+      const inOtherField =
+        !!el &&
+        el !== letterAreaRef.current &&
+        (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.isContentEditable);
+      if (inOtherField) return;
+      e.preventDefault();
+      if (isUndo) undo();
+      else redo();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [undo, redo]);
 
   /* 画布缓冲区跟随书写区 CSS 尺寸 × DPR，切换纸张 / 窗口变化时自动重建 */
   useEffect(() => {
@@ -675,25 +909,43 @@ export default function RecordStudio() {
       ctx.lineWidth = 2;
       ctx.lineCap = "round";
       ctx.lineJoin = "round";
+      /* 缓冲区重建会清空画布 —— 把存着的笔画重新画回去 */
+      redrawCanvas();
     };
     resize();
     const ro = new ResizeObserver(resize);
     ro.observe(c);
     return () => ro.disconnect();
-  }, []);
+  }, [redrawCanvas]);
 
   const strokePoint = (e: ReactPointerEvent<HTMLCanvasElement>) => {
     const rect = e.currentTarget.getBoundingClientRect();
     return { x: e.clientX - rect.left, y: e.clientY - rect.top };
   };
 
+  /* CSS 像素 → 归一化（0~1）：换纸张 / 改窗口大小后还能画回原位 */
+  const normPoint = (
+    p: { x: number; y: number },
+    rect: DOMRect,
+  ) => ({
+    x: rect.width > 0 ? p.x / rect.width : 0,
+    y: rect.height > 0 ? p.y / rect.height : 0,
+  });
+
   const handleStrokeStart = (e: ReactPointerEvent<HTMLCanvasElement>) => {
     const ctx = e.currentTarget.getContext("2d");
     if (!ctx) return;
     drawingRef.current = true;
-    lastPointRef.current = strokePoint(e);
+    const p = strokePoint(e);
+    lastPointRef.current = p;
     ctx.strokeStyle = inkColor;
     ctx.lineWidth = penSize;
+    /* 记下这一笔（颜色 / 笔触在落笔时就定死） */
+    currentStrokeRef.current = {
+      points: [normPoint(p, e.currentTarget.getBoundingClientRect())],
+      color: inkColor,
+      size: penSize,
+    };
     e.currentTarget.setPointerCapture(e.pointerId);
   };
 
@@ -708,6 +960,10 @@ export default function RecordStudio() {
     ctx.lineTo(p.x, p.y);
     ctx.stroke();
     lastPointRef.current = p;
+    /* 同步记录归一化点，撤销时按新尺寸重画 */
+    currentStrokeRef.current?.points.push(
+      normPoint(p, e.currentTarget.getBoundingClientRect()),
+    );
     /* 节流导出：即使 pointerup 丢失，NFC 预览也能拿到最新笔迹 */
     const now = Date.now();
     if (now - lastExportRef.current > 120) {
@@ -722,6 +978,13 @@ export default function RecordStudio() {
     if (!drawingRef.current) return;
     drawingRef.current = false;
     lastPointRef.current = null;
+    /* 这一笔画完了 —— 收进笔画列表，并记一条历史快照（可以撤销） */
+    const stroke = currentStrokeRef.current;
+    currentStrokeRef.current = null;
+    if (stroke && stroke.points.length > 0) {
+      strokesRef.current.push(stroke);
+      pushSnapshot(letterTextRef.current);
+    }
     /* 落笔结束把透明笔迹导出为 Base64，供 NFC 预览的手写信纸使用 */
     const c = handwriteRef.current;
     if (c && letterMode === "handwrite") {
@@ -729,11 +992,31 @@ export default function RecordStudio() {
     }
   };
 
+  /* 正文输入：立刻更新显示，停顿 600ms 才记一条历史（「停止输入」= 一次动作） */
+  const onLetterChange = (v: string) => {
+    setLetterText(v);
+    letterTextRef.current = v;
+    if (textTimerRef.current) window.clearTimeout(textTimerRef.current);
+    textTimerRef.current = window.setTimeout(() => {
+      textTimerRef.current = null;
+      pushSnapshot(v);
+    }, 600);
+  };
+
   const clearHandwriting = () => {
+    strokesRef.current = [];
+    currentStrokeRef.current = null;
     const c = handwriteRef.current;
     const ctx = c?.getContext("2d");
-    if (c && ctx) ctx.clearRect(0, 0, c.width, c.height);
+    if (c && ctx) {
+      ctx.save();
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.clearRect(0, 0, c.width, c.height);
+      ctx.restore();
+    }
     updateDesign({ handwrittenImage: null });
+    /* 「清除笔迹」也是一次动作 —— 记一条快照，可以撤销回来 */
+    pushSnapshot(letterTextRef.current);
   };
 
   const recorderRef = useRef<MediaRecorder | null>(null);
@@ -1191,15 +1474,36 @@ export default function RecordStudio() {
                 </button>
               ))}
             </div>
-            {letterMode === "handwrite" && (
-              <button
-                type="button"
-                onClick={clearHandwriting}
-                className="rounded-full px-2.5 py-1 text-[10px] font-semibold text-[#1C2329]/45 transition hover:text-[#E65100]"
-              >
-                {rt.clearStrokes}
-              </button>
-            )}
+            {/* 撤销 / 重做：两种书写方式都用得上（打字停笔、画画抬笔各算一次动作） */}
+            <div className="flex items-center gap-2">
+              <div className="flex items-center gap-1">
+                <TooltipButton
+                  label={undoCopy.undo}
+                  disabled={!canUndo}
+                  onClick={undo}
+                  testId="note-undo"
+                >
+                  <Undo2 className="h-3.5 w-3.5" strokeWidth={1.8} />
+                </TooltipButton>
+                <TooltipButton
+                  label={undoCopy.redo}
+                  disabled={!canRedo}
+                  onClick={redo}
+                  testId="note-redo"
+                >
+                  <Redo2 className="h-3.5 w-3.5" strokeWidth={1.8} />
+                </TooltipButton>
+              </div>
+              {letterMode === "handwrite" && (
+                <button
+                  type="button"
+                  onClick={clearHandwriting}
+                  className="rounded-full px-2.5 py-1 text-[10px] font-semibold text-[#1C2329]/45 transition hover:text-[#E65100]"
+                >
+                  {rt.clearStrokes}
+                </button>
+              )}
+            </div>
           </div>
 
           {/* 排版工具栏：字号 + 墨色 */}
@@ -1288,8 +1592,9 @@ export default function RecordStudio() {
                 />
               )}
               <textarea
+                ref={letterAreaRef}
                 value={letterText}
-                onChange={(e) => setLetterText(e.target.value)}
+                onChange={(e) => onLetterChange(e.target.value)}
                 placeholder={rt.defaultLetter}
                 spellCheck={false}
                 className={`absolute inset-0 resize-none overflow-y-auto bg-transparent px-[4%] py-[3%] font-serif outline-none placeholder:text-black/25 ${
@@ -1303,6 +1608,7 @@ export default function RecordStudio() {
               />
               <canvas
                 ref={handwriteRef}
+                data-testid="note-canvas"
                 onPointerDown={handleStrokeStart}
                 onPointerMove={handleStrokeMove}
                 onPointerUp={handleStrokeEnd}

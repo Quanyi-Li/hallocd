@@ -3,6 +3,7 @@ import Link from "next/link";
 import { notFound } from "next/navigation";
 
 import { db } from "@/lib/db";
+import BackButton from "@/components/BackButton";
 import LangText from "@/components/LangText";
 
 /**
@@ -67,6 +68,8 @@ export default async function GiftPage({
 
   return (
     <main className="relative min-h-screen bg-[#F8F4EC] px-6 pb-28 pt-[96px] text-[#1C2329] sm:px-10">
+      {/* 左上角「返回上一页」——固定在全局导航下方 */}
+      <BackButton />
       <div className="mx-auto w-full max-w-2xl">
         <p className="text-[10px] font-semibold uppercase tracking-[0.3em] text-[#E65100]">
           Someone sent you a Hallo CD

@@ -4,6 +4,7 @@ import { notFound } from "next/navigation";
 import { Suspense } from "react";
 
 import AgentBinding from "@/components/AgentBinding";
+import BackButton from "@/components/BackButton";
 import ProfileCdCard from "@/components/ProfileCdCard";
 import ProfileEditor from "@/components/ProfileEditor";
 import LangText from "@/components/LangText";
@@ -50,6 +51,8 @@ export default async function ProfilePage({
 
   return (
     <main className="relative min-h-screen bg-[#F8F4EC] px-6 pb-28 pt-[96px] text-[#1C2329] sm:px-10">
+      {/* 左上角「返回上一页」——固定在全局导航下方 */}
+      <BackButton />
       <div className="mx-auto w-full max-w-3xl">
         {/* ---- 名片（shell） ---- */}
         <header className="flex flex-col gap-5 sm:flex-row sm:items-center">

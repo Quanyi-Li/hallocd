@@ -6,6 +6,7 @@ import { AnimatePresence, motion } from "framer-motion";
 import type { Product } from "@/lib/products";
 import { PAPER_SKINS } from "./paperSkins";
 import { useLang } from "@/lib/i18n";
+import BackButton from "./BackButton";
 import SpineShelf from "./SpineShelf";
 import CDCase3D from "./CDCase3D";
 
@@ -47,6 +48,13 @@ function DetailModal({
       exit={{ opacity: 0 }}
       transition={{ duration: 0.25 }}
     >
+      {/* CD 详情页的返回键。
+          弹层打开时**历史栈没有变化**，所以这里的「返回」不能是 router.back()
+          —— 那会把用户直接带离画廊页。语义是「回到刚才那张 CD 列表」= 关掉弹层。
+          z-index 抬到 60：弹层根节点是 z-50，不抬的话按钮会被整片遮罩盖住。
+          位置沿用页面级按钮的坐标，弹层一开就正好顶替掉它。 */}
+      <BackButton onBack={onClose} style={{ zIndex: 60 }} />
+
       {/* 遮罩：米色磨砂，点击关闭 */}
       <div
         className="absolute inset-0 bg-[#F7F5EF]/90 backdrop-blur-md"

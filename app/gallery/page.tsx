@@ -1,4 +1,5 @@
 import type { Metadata } from "next";
+import BackButton from "@/components/BackButton";
 import GalleryView from "@/components/GalleryView";
 
 export const metadata: Metadata = {
@@ -10,6 +11,8 @@ export const metadata: Metadata = {
 export default function GalleryPage() {
   return (
     <main>
+      {/* 左上角「返回上一页」——固定在全局导航下方 */}
+      <BackButton />
       <GalleryView />
     </main>
   );

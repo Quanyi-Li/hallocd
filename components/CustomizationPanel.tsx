@@ -162,8 +162,6 @@ export type CustomizationPanelProps = {
   activeLayer: LayerId;
   onLayerChange: (layer: LayerId) => void;
   /* disc 层 */
-  discColor: string;
-  onColorChange: (hex: string) => void;
   discArtName: string | null;
   onDiscArtUpload: (file: File) => void;
   onDiscArtClear: () => void;
@@ -281,8 +279,6 @@ function ResetButton({
 export default function CustomizationPanel({
   activeLayer,
   onLayerChange,
-  discColor,
-  onColorChange,
   discArtName,
   onDiscArtUpload,
   onDiscArtClear,
@@ -367,47 +363,23 @@ export default function CustomizationPanel({
           transition={{ duration: 0.2, ease: "easeOut" }}
           className="pt-6"
         >
-          {/* ======== CD 盘面 ======== */}
+          {/* ======== CD 盘面 ========
+              v2.28：盘面调色盘（Disc Color 标题 + 取色器 + hex 值 + 提示）
+              整块移除 —— 盘面底色不再由编辑器决定，改由全局 design 快照给出。
+              这里只留「上传盘面图」，其余 Tab 一律不动。 */}
           {activeLayer === "disc" && (
-            <div className="space-y-6">
-              <div>
-                <p className="text-[10px] font-semibold uppercase tracking-[0.3em] text-[#1C2329]/40">
-                  Disc Color
-                </p>
-                <div className="mt-4 flex items-start gap-4">
-                  <HexColorPicker
-                    color={discColor}
-                    onChange={onColorChange}
-                    style={{ width: "100%", maxWidth: 200, height: 160 }}
-                  />
-                  <div className="flex flex-col items-center gap-2 pt-1">
-                    <span
-                      className="h-9 w-9 rounded-full ring-1 ring-black/10"
-                      style={{ background: discColor }}
-                    />
-                    <span className="font-mono text-[10px] uppercase tracking-wider text-[#1C2329]/50">
-                      {discColor}
-                    </span>
-                  </div>
-                </div>
-                <p className="mt-3 text-[10px] text-[#1C2329]/35">
-                  {st.discHint}
-                </p>
-              </div>
-
-              <div>
-                <UploadBox
-                  name={discArtName}
-                  placeholder="Upload Disc Art"
-                  hint={st.discUploadHint}
-                  onUpload={onDiscArtUpload}
-                />
-                <ResetButton
-                  disabled={!discArtName}
-                  label={st.resetDisc}
-                  onClick={onDiscArtClear}
-                />
-              </div>
+            <div>
+              <UploadBox
+                name={discArtName}
+                placeholder="Upload Disc Art"
+                hint={st.discUploadHint}
+                onUpload={onDiscArtUpload}
+              />
+              <ResetButton
+                disabled={!discArtName}
+                label={st.resetDisc}
+                onClick={onDiscArtClear}
+              />
             </div>
           )}
 
